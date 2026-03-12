@@ -4,21 +4,40 @@ import { env, requireLinearApiKey } from "./config.js";
 import { buildCodemode } from "./codemode/build.js";
 
 const app = new Hono();
-const { codemode, tools } = buildCodemode();
-const executeTool = {
-  name: "execute",
-  description:
-    codemode.description ??
-    "Execute JavaScript code to interact with Linear. Use the provided TypeScript types.",
-  inputSchema: {
-    type: "object",
-    properties: {
-      code: { type: "string", description: "Async arrow function in JavaScript" }
-    },
-    required: ["code"],
-    additionalProperties: false
+
+let codemodeStatePromise:
+  | Promise<{
+      codemode: Awaited<ReturnType<typeof buildCodemode>>["codemode"];
+      tools: Record<string, unknown>;
+    }>
+  | null = null;
+
+async function getCodemodeState() {
+  if (!codemodeStatePromise) {
+    codemodeStatePromise = buildCodemode();
   }
-};
+  return codemodeStatePromise;
+}
+
+function buildExecuteTool(description: string | undefined) {
+  return {
+    name: "execute",
+    description:
+      description ??
+      "Execute JavaScript code to interact with Linear. Use the provided TypeScript types.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        code: {
+          type: "string",
+          description: "Async arrow function in JavaScript"
+        }
+      },
+      required: ["code"],
+      additionalProperties: false
+    }
+  };
+}
 
 function jsonRpcResult(id: unknown, result: unknown) {
   return { jsonrpc: "2.0", id, result };
@@ -30,7 +49,8 @@ function jsonRpcError(id: unknown, code: number, message: string) {
 
 app.get("/health", (c) => c.json({ status: "ok" }));
 
-app.get("/tools", (c) => {
+app.get("/tools", async (c) => {
+  const { tools } = await getCodemodeState();
   const toolNames = Object.keys(tools);
   return c.json({ tools: toolNames });
 });
@@ -56,6 +76,8 @@ app.post("/mcp", async (c) => {
   }
 
   if (method === "tools/list") {
+    const { codemode } = await getCodemodeState();
+    const executeTool = buildExecuteTool(codemode.description);
     return c.json(jsonRpcResult(id, { tools: [executeTool] }));
   }
 
@@ -71,6 +93,7 @@ app.post("/mcp", async (c) => {
 
     try {
       requireLinearApiKey();
+      const { codemode } = await getCodemodeState();
       const result = await codemode.execute({ code: args.code });
       return c.json(jsonRpcResult(id, result));
     } catch (err) {
@@ -102,6 +125,7 @@ app.post("/execute", async (c) => {
     requireLinearApiKey();
   }
 
+  const { codemode } = await getCodemodeState();
   const result = await codemode.execute({ code: body.code });
   return c.json(result);
 });
