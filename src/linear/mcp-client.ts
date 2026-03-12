@@ -1,4 +1,4 @@
-import { env, requireLinearApiKey } from "../config.js";
+import { env, getLinearApiKey, requireLinearApiKey } from "../config.js";
 
 const DEFAULT_MCP_URL = "https://mcp.linear.app/mcp";
 
@@ -30,7 +30,7 @@ export class LinearMcpClient {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        Authorization: `Bearer ${env.LINEAR_API_KEY}`
+        Authorization: `Bearer ${getLinearApiKey()}`
       },
       body: JSON.stringify({
         jsonrpc: "2.0",
@@ -68,7 +68,7 @@ export class LinearMcpClient {
       headers: {
         "Content-Type": "application/json",
         Accept: "application/json, text/event-stream",
-        Authorization: `Bearer ${env.LINEAR_API_KEY}`,
+        Authorization: `Bearer ${getLinearApiKey()}`,
         "Mcp-Session-Id": this.#sessionId as string
       },
       body: JSON.stringify({

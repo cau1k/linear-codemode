@@ -1,11 +1,6 @@
 import { jsonSchema } from "ai";
 import { LinearMcpClient } from "./mcp-client.js";
-
-interface McpToolDescriptor {
-  name: string;
-  description?: string;
-  inputSchema?: Record<string, unknown>;
-}
+import type { McpToolDescriptor } from "../codemode/description.js";
 
 interface McpToolsListResult {
   tools: McpToolDescriptor[];
@@ -36,5 +31,5 @@ export async function loadMcpToolDescriptors() {
     };
   }
 
-  return toolDescriptors;
+  return { toolDescriptors, rawTools: result.tools };
 }

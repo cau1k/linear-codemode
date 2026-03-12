@@ -2,6 +2,7 @@ import { serve } from "@hono/node-server";
 import { Hono } from "hono";
 import { env, requireLinearApiKey } from "./config.js";
 import { buildCodemode } from "./codemode/build.js";
+import { buildExecuteDescription } from "./codemode/description.js";
 
 const app = new Hono();
 
@@ -9,6 +10,7 @@ let codemodeStatePromise:
   | Promise<{
       codemode: Awaited<ReturnType<typeof buildCodemode>>["codemode"];
       tools: Record<string, unknown>;
+      rawTools: Awaited<ReturnType<typeof buildCodemode>>["rawTools"];
     }>
   | null = null;
 
@@ -19,12 +21,20 @@ async function getCodemodeState() {
   return codemodeStatePromise;
 }
 
-function buildExecuteTool(description: string | undefined) {
+function buildExecuteTool(options: {
+  description: string | undefined;
+  rawTools: Awaited<ReturnType<typeof buildCodemode>>["rawTools"];
+}) {
+  const description = buildExecuteDescription({
+    rawTools: options.rawTools,
+    mode: env.CODEMODE_DESCRIPTION_MODE,
+    fallback: options.description,
+    maxDepth: env.CODEMODE_SCHEMA_MAX_DEPTH
+  });
+
   return {
     name: "execute",
-    description:
-      description ??
-      "Execute JavaScript code to interact with Linear. Use the provided TypeScript types.",
+    description,
     inputSchema: {
       type: "object",
       properties: {
@@ -76,8 +86,11 @@ app.post("/mcp", async (c) => {
   }
 
   if (method === "tools/list") {
-    const { codemode } = await getCodemodeState();
-    const executeTool = buildExecuteTool(codemode.description);
+    const { codemode, rawTools } = await getCodemodeState();
+    const executeTool = buildExecuteTool({
+      description: codemode.description,
+      rawTools
+    });
     return c.json(jsonRpcResult(id, { tools: [executeTool] }));
   }
 
