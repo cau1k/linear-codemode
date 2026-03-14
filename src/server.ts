@@ -5,6 +5,9 @@ import { buildCodemode } from "./codemode/build.js";
 import { buildExecuteDescription } from "./codemode/description.js";
 
 const app = new Hono();
+const debugMcp = process.env.DEBUG_MCP === "1";
+
+const sessions = new Set<string>();
 
 let codemodeStatePromise:
   | Promise<{
@@ -57,12 +60,133 @@ function jsonRpcError(id: unknown, code: number, message: string) {
   return { jsonrpc: "2.0", id, error: { code, message } };
 }
 
+function wantsSse(acceptHeader: string | undefined) {
+  if (!acceptHeader) return false;
+  if (acceptHeader.includes("application/json")) return false;
+  return acceptHeader.includes("text/event-stream");
+}
+
+function ssePayload(payload: unknown) {
+  return `event: message\ndata: ${JSON.stringify(payload)}\n\n`;
+}
+
+function sseResponse(
+  c: Parameters<Hono["post"]>[1] extends (c: infer C) => unknown ? C : never,
+  payload: unknown,
+  sessionId?: string
+) {
+  const encoder = new TextEncoder();
+  const stream = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(ssePayload(payload)));
+      controller.close();
+    }
+  });
+
+  const headers: Record<string, string> = {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+    "Mcp-Protocol-Version": "2024-11-05"
+  };
+
+  if (sessionId) {
+    headers["Mcp-Session-Id"] = sessionId;
+  }
+
+  return c.body(stream, 200, headers);
+}
+
+function heartbeatStream() {
+  const encoder = new TextEncoder();
+  let interval: NodeJS.Timeout | null = null;
+
+  return new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(": connected\n\n"));
+      interval = setInterval(() => {
+        controller.enqueue(encoder.encode(": ping\n\n"));
+      }, 15000);
+    },
+    cancel() {
+      if (interval) clearInterval(interval);
+    }
+  });
+}
+
+function jsonResponse(
+  c: Parameters<Hono["post"]>[1] extends (c: infer C) => unknown ? C : never,
+  payload: unknown,
+  status = 200,
+  sessionId?: string
+) {
+  const headers: Record<string, string> = {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+    "Mcp-Protocol-Version": "2024-11-05"
+  };
+  if (sessionId) {
+    headers["Mcp-Session-Id"] = sessionId;
+  }
+  return c.json(payload, status, headers);
+}
+
+function readSessionId(c: Parameters<Hono["post"]>[1] extends (c: infer C) => unknown ? C : never) {
+  return c.req.header("Mcp-Session-Id") ?? c.req.header("mcp-session-id");
+}
+
 app.get("/health", (c) => c.json({ status: "ok" }));
 
 app.get("/tools", async (c) => {
   const { tools } = await getCodemodeState();
   const toolNames = Object.keys(tools);
   return c.json({ tools: toolNames });
+});
+
+app.options("/mcp", (c) =>
+  c.body(null, 204, {
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id"
+  })
+);
+
+app.get("/mcp", (c) => {
+  const sessionId = readSessionId(c);
+  if (!sessionId || !sessions.has(sessionId)) {
+    return c.text("Session not found", 404);
+  }
+
+  const headers: Record<string, string> = {
+    "Content-Type": "text/event-stream",
+    "Cache-Control": "no-cache",
+    Connection: "keep-alive",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Headers":
+      "Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version",
+    "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+    "Access-Control-Expose-Headers": "Mcp-Session-Id",
+    "Mcp-Protocol-Version": "2024-11-05",
+    "Mcp-Session-Id": sessionId
+  };
+
+  return c.body(heartbeatStream(), 200, headers);
+});
+
+app.delete("/mcp", (c) => {
+  const sessionId = readSessionId(c);
+  if (sessionId) sessions.delete(sessionId);
+  return c.body(null, 204);
 });
 
 app.post("/mcp", async (c) => {
@@ -74,15 +198,53 @@ app.post("/mcp", async (c) => {
   }>();
 
   const { id, method, params } = body ?? {};
+  const accept = c.req.header("Accept");
+  const useSse = wantsSse(accept);
 
-  if (method === "initialize") {
-    return c.json(
-      jsonRpcResult(id, {
-        protocolVersion: "2024-11-05",
-        capabilities: { tools: {} },
-        serverInfo: { name: "linear-codemode", version: "0.1.0" }
+  if (debugMcp) {
+    console.log(
+      JSON.stringify({
+        event: "mcp.request",
+        method,
+        accept,
+        useSse,
+        session: readSessionId(c)
       })
     );
+  }
+
+  if (method === "initialize") {
+    if (readSessionId(c)) {
+      const payload = jsonRpcError(
+        id,
+        -32600,
+        "Invalid Request: Initialization requests must not include a sessionId"
+      );
+      return useSse ? sseResponse(c, payload) : jsonResponse(c, payload, 400);
+    }
+
+    const sessionId = crypto.randomUUID();
+    sessions.add(sessionId);
+
+    const payload = jsonRpcResult(id, {
+      protocolVersion: "2024-11-05",
+      capabilities: { tools: {} },
+      serverInfo: { name: "linear-codemode", version: "0.1.0" }
+    });
+
+    return useSse
+      ? sseResponse(c, payload, sessionId)
+      : jsonResponse(c, payload, 200, sessionId);
+  }
+
+  if (method === "notifications/initialized" || method === "initialized") {
+    return c.body(null, 204);
+  }
+
+  const sessionId = readSessionId(c);
+  if (!sessionId || !sessions.has(sessionId)) {
+    const payload = jsonRpcError(id, -32001, "Session not found");
+    return useSse ? sseResponse(c, payload) : jsonResponse(c, payload, 400);
   }
 
   if (method === "tools/list") {
@@ -91,37 +253,47 @@ app.post("/mcp", async (c) => {
       description: codemode.description,
       rawTools
     });
-    return c.json(jsonRpcResult(id, { tools: [executeTool] }));
+    const payload = jsonRpcResult(id, { tools: [executeTool] });
+    return useSse ? sseResponse(c, payload) : jsonResponse(c, payload);
   }
 
   if (method === "tools/call") {
     const name = params?.name;
     if (name !== "execute") {
-      return c.json(jsonRpcError(id, -32601, "Tool not found"), 404);
+      const payload = jsonRpcError(id, -32601, "Tool not found");
+      return useSse ? sseResponse(c, payload) : jsonResponse(c, payload, 404);
     }
     const args = params?.arguments as { code?: string } | undefined;
     if (!args?.code) {
-      return c.json(jsonRpcError(id, -32602, "Missing code"), 400);
+      const payload = jsonRpcError(id, -32602, "Missing code");
+      return useSse ? sseResponse(c, payload) : jsonResponse(c, payload, 400);
     }
 
     try {
       requireLinearApiKey();
       const { codemode } = await getCodemodeState();
       const result = await codemode.execute({ code: args.code });
-      return c.json(jsonRpcResult(id, result));
+      const payload = jsonRpcResult(id, {
+        content: [
+          {
+            type: "text",
+            text: JSON.stringify(result)
+          }
+        ]
+      });
+      return useSse ? sseResponse(c, payload) : jsonResponse(c, payload);
     } catch (err) {
-      return c.json(
-        jsonRpcError(
-          id,
-          -32000,
-          err instanceof Error ? err.message : String(err)
-        ),
-        500
+      const payload = jsonRpcError(
+        id,
+        -32000,
+        err instanceof Error ? err.message : String(err)
       );
+      return useSse ? sseResponse(c, payload) : jsonResponse(c, payload, 500);
     }
   }
 
-  return c.json(jsonRpcError(id, -32601, "Method not found"), 404);
+  const payload = jsonRpcError(id, -32601, "Method not found");
+  return useSse ? sseResponse(c, payload) : jsonResponse(c, payload, 404);
 });
 
 app.post("/execute", async (c) => {
